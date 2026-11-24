@@ -6,7 +6,8 @@
 #   MITTWALD_API_TOKEN   API token (from ACME_DNS_API_TOKEN)
 #   MITTWALD_PROJECT_ID  optional project ID or short ID (from
 #                        ACME_DNS_MITTWALD_PROJECT); without it the project is
-#                        looked up in the list of all domains
+#                        looked up in the list of all domains (needs a user
+#                        token; project tokens see an empty list)
 #
 # A provider implements dns_set_txt <fqdn> <value> and dns_clear_txt <fqdn>,
 # and optionally dns_check <fqdn>, which runs before certbot is started.
@@ -47,7 +48,7 @@ mittwald_project() {
     domains=$(mittwald_get /domains) ||
         die "Listing the domains failed – set ACME_DNS_MITTWALD_PROJECT to skip this lookup"
     project=$(mittwald_project_for "$1" "$domains")
-    [[ -n $project ]] || die "No domain in the mittwald account matches $1 – set ACME_DNS_MITTWALD_PROJECT"
+    [[ -n $project ]] || die "No domain in the mittwald account matches $1 – project API tokens see no domains here, set ACME_DNS_MITTWALD_PROJECT"
     printf '%s\n' "$project"
 }
 
