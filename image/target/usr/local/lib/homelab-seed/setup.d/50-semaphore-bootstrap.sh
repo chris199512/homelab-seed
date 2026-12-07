@@ -25,9 +25,9 @@ sem_login() {
     [[ -n $SEMAPHORE_TOKEN ]] || die "Could not create a Semaphore API token"
 }
 
-# find_id <collection-path> <name>
+# find_id <collection-path> <name>; Semaphore answers an empty list with null.
 find_id() {
-    sem_api GET "$1" | jq -r --arg n "$2" 'first(.[] | select(.name == $n) | .id) // empty'
+    sem_api GET "$1" | jq -r --arg n "$2" 'first((. // [])[] | select(.name == $n) | .id) // empty'
 }
 
 # ensure <collection-path> <name> <json>: prints the id, creates the resource if missing.

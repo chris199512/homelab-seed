@@ -1,0 +1,3 @@
+// homelab-seed: wait for a running apt/dpkg (e.g. unattended-upgrades on first
+// boot) instead of failing at once – also for third-party installers.
+DPkg::Lock::Timeout "600";

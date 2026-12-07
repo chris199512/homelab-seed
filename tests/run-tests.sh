@@ -345,6 +345,14 @@ check "Semaphore secrets keep quotes, backslashes and = in values" '
     assert_eq "$(jq -r ".[3].name" <<<"$json")" "LAST"
     assert_eq "$(jq length <<<"$json")" "4"'
 
+check "bootstrap: find_id copes with Semaphore's null for an empty list" '
+    command -v jq >/dev/null || { echo "jq missing"; exit $SKIP; }
+    . "$HELPERS"; load_target
+    sem_api() { case $2 in /empty) echo null ;; *) echo "[{\"name\":\"a\",\"id\":7}]" ;; esac; }
+    out=$(find_id /empty a 2>&1)
+    assert_eq "$out" ""
+    assert_eq "$(find_id /list a)" "7"'
+
 check "mittwald: the longest matching domain wins" '
     command -v jq >/dev/null || { echo "jq missing"; exit $SKIP; }
     . "$HELPERS"; load_target
