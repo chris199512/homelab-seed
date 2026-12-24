@@ -17,7 +17,7 @@ trap 'sudo umount "$WORK/mnt" 2>/dev/null || true; [[ -z ${LOOP:-} ]] || sudo lo
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*" >&2; }
 fail() { printf '\033[1;31mFAILED:\033[0m %s\n' "$*" >&2; exit 1; }
 
-if ! command -v qemu-system-x86_64 >/dev/null || ! ls /usr/share/OVMF/OVMF_CODE*.fd >/dev/null 2>&1; then
+if ! command -v qemu-system-x86_64 >/dev/null || ! compgen -G "/usr/share/OVMF/OVMF_CODE*.fd" >/dev/null; then
     log "Installing QEMU and OVMF"
     sudo apt-get update -qq
     sudo apt-get install -y -qq qemu-system-x86 ovmf >/dev/null
@@ -30,8 +30,9 @@ else
     ACCEL=(-accel tcg)
 fi
 
-CODE=$(ls /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd 2>/dev/null | head -n1)
-VARS_TEMPLATE=$(ls /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd 2>/dev/null | head -n1)
+first_file() { local f; for f; do [[ -f $f ]] && { echo "$f"; return; }; done; fail "none of $* found"; }
+CODE=$(first_file /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd)
+VARS_TEMPLATE=$(first_file /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd)
 cp "$VARS_TEMPLATE" "$WORK/vars.fd"
 cp --sparse=always "$IMAGE" "$WORK/stick.img"
 truncate -s 16G "$WORK/disk.img"

@@ -105,6 +105,7 @@ load_config() {
     # Deprecated: INSTALLER_IF_INSTALLED=overwrite meant "overwrite without asking".
     if [[ -n $INSTALLER_IF_INSTALLED ]]; then
         warn "INSTALLER_IF_INSTALLED is deprecated – use INSTALLER_WIPE (ask, yes or no)"
+        # shellcheck disable=SC2034 # read by build-image.sh
         [[ $INSTALLER_IF_INSTALLED != overwrite ]] || INSTALLER_WIPE=yes
     fi
 

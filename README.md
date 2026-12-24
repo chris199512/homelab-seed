@@ -1,10 +1,12 @@
 # homelab-seed
 
-Turn a Raspberry Pi into the first, self-installing node of your homelab.
+Turn a Raspberry Pi – or an x86-64 PC – into the first, self-installing node of
+your homelab.
 
-You build a USB stick image on your computer. Plug it into the Pi, power on,
-and walk away: the stick writes a fresh, pre-configured Raspberry Pi OS to the
-SD card, the Pi reboots into it and sets itself up – updates, Docker,
+You build a USB stick image on your computer. Plug it into the Pi or PC, power
+on, and walk away: the stick writes a fresh, pre-configured system to the disk
+(Raspberry Pi OS on the Pi's SD card, Debian 13 on a PC), the machine reboots
+into it and sets itself up – updates, Docker,
 [Semaphore UI](https://semaphoreui.com) for Ansible, optionally an nginx
 reverse proxy with HTTPS, and your own Ansible project that takes over from
 there. Every part can be switched on or off.
@@ -13,15 +15,19 @@ there. Every part can be switched on or off.
 [Wiki](https://github.com/chris199512/homelab-seed/wiki) – English and Deutsch.**
 
 ```
- build.sh ──▶ USB stick ──boot──▶ installer writes + verifies SD card ──reboot──▶
- SD card: first-boot setup ──▶ Docker ─▶ Semaphore ─▶ (nginx + TLS) ─▶ your bootstrap playbook
+ build.sh ──▶ USB stick ──boot──▶ installer writes + verifies the disk ──reboot──▶
+ disk: first-boot setup ──▶ Docker ─▶ Semaphore ─▶ (nginx + TLS) ─▶ your bootstrap playbook
 ```
 
 ## Features
 
-- **Fully unattended**: no keyboard, monitor or wizard needed
-- **Safe installer**: refuses to overwrite the disk it runs from, verifies the
-  written image, does not reinstall an already installed system
+- **Fully unattended**: no keyboard, monitor or wizard needed (or, if you
+  prefer, the installer asks before it erases anything)
+- **Raspberry Pi or PC**: Raspberry Pi OS on a Pi 3B+/4/5, Debian 13 on any
+  x86-64 PC with UEFI (Secure Boot works)
+- **Safe installer**: picks the only disk or asks which one, asks before it
+  erases a disk that is not empty, never touches the disk it runs from,
+  verifies the written image, never reinstalls the system it just installed
 - **Resumable setup**: every step runs once; if one fails (e.g. no network),
   systemd retries and the setup continues where it stopped
 - **Secure defaults**: SSH keys only, no root login, secrets are deleted from
@@ -47,9 +53,13 @@ there. Every part can be switched on or off.
 
 Local builds need about 15 GB of free disk space for Docker.
 
-**To run:** a Raspberry Pi with 64-bit support that can boot from USB
-(Pi 3B+, 4, 5), an SD card (≥ 8 GB) as the target, a USB stick (≥ 16 GB), and
-internet access via Ethernet or Wi-Fi.
+**To run**, a USB stick (≥ 16 GB) and internet access, plus:
+
+- **`PLATFORM="rpi"`** (default): a Raspberry Pi with 64-bit support that can
+  boot from USB (Pi 3B+, 4, 5) and an SD card (≥ 8 GB) as the target; Ethernet
+  or Wi-Fi.
+- **`PLATFORM="pc"`**: an x86-64 PC with UEFI (no legacy BIOS boot) and a disk
+  (≥ 8 GB); Ethernet. Building the PC image needs an x86-64 machine or runner.
 
 ## Quick start
 
@@ -101,6 +111,31 @@ Then:
 
 Watch progress over SSH with `journalctl -fu homelab-seed-setup`.
 
+### On a PC
+
+Set `PLATFORM="pc"` and build as above. Boot the PC from the stick (boot menu,
+often F12, F11 or Esc). The installer writes Debian 13 to the internal disk,
+grows it to the full disk, adds a UEFI boot entry and reboots (or powers off).
+Remove the stick; the PC boots from its disk and sets itself up like the Pi.
+Secure Boot can stay on – the image uses Debian's signed boot loader.
+
+### Which disk, and erasing it
+
+- **`TARGET_DEVICE="auto"`** (default): if there is exactly one disk besides the
+  stick, it is used. With several disks the installer lists them on the screen
+  and asks for a number. `TARGET_DEVICE="/dev/mmcblk0"` (or `/dev/nvme0n1`, …)
+  always uses that disk.
+- **`INSTALLER_WIPE`**: an empty disk is written without asking. If the disk
+  holds anything (partitions, file systems, an older homelab-seed), the
+  installer shows what is on it and only continues after you type `YES`
+  (`"ask"`, default). Without a monitor use `"yes"` (overwrite) or `"no"`
+  (stop).
+- A disk that already holds the system from this very stick is never written
+  again – leaving the stick in after the installation cannot cause a loop.
+
+Questions appear on the screen (tty1), so `"ask"` and several disks with
+`"auto"` need a monitor and keyboard.
+
 ### Booting from USB
 
 - **Pi 3B+**: USB boot has to be enabled once: add `program_usb_boot_mode=1`
@@ -121,7 +156,8 @@ hooks) are resolved relative to `config.env`.
 | --- | --- |
 | System | hostname, locale, keyboard, timezone, admin user with SSH keys |
 | Network | Ethernet or Wi-Fi, DHCP or static IPv4, DNS servers, NTP servers |
-| Installer | target disk, behaviour if a system is already installed, reboot or power off |
+| Platform | Raspberry Pi (Raspberry Pi OS) or PC (Debian 13, UEFI), base image URL and checksum |
+| Installer | target disk or automatic choice, erasing a used disk (ask/yes/no), reboot or power off |
 | Setup | system upgrade on/off, reboot when done on/off, extra packages, hooks |
 | Security | unattended security updates (optional automatic reboot), ufw firewall |
 | Components | Docker, Semaphore, nginx proxy – each on/off, ports configurable |
@@ -355,9 +391,17 @@ Outputs: `image` and `checksum` (paths of the files).
 
 ## Troubleshooting
 
-**The installer says the target already contains a system.** It does not
-reinstall an existing homelab-seed system. Rebuild with
-`INSTALLER_IF_INSTALLED="overwrite"` or wipe the SD card.
+**The installer stops with "is not empty".** `INSTALLER_WIPE="no"` keeps used
+disks untouched, and with `"ask"` anything but `YES` cancels. Use `"ask"` with a
+monitor, `"yes"` without one, or wipe the disk first.
+
+**The installer waits and nothing happens (no monitor).** It is asking a
+question on the screen: several disks with `TARGET_DEVICE="auto"`, or a used
+disk with `INSTALLER_WIPE="ask"`. Set `TARGET_DEVICE` to the disk and
+`INSTALLER_WIPE="yes"` for installations without a monitor.
+
+**The installer says the disk already holds the system from this stick.** The
+installation is done – remove the stick and restart.
 
 **The setup stops at "Waiting for internet access".** The Pi needs Ethernet
 with DHCP and internet access. The setup waits 10 minutes per attempt and
