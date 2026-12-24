@@ -55,8 +55,24 @@ qemu "$WORK/install.log" 30m \
     -device usb-storage,drive=stick,removable=on,bootindex=1 \
     -drive if=none,id=disk,format=raw,file="$WORK/disk.img" -device virtio-blk-pci,drive=disk,bootindex=2 ||
     rc=$?
+# show_journal <image> <unit>: the unit's journal from the image's root partition.
+show_journal() {
+    local loop mnt=$WORK/jmnt
+    loop=$(sudo losetup --find --show --partscan "$1") || return 0
+    mkdir -p "$mnt"
+    if sudo mount -o ro "${loop}p1" "$mnt"; then
+        echo "--- journal of $2 ---" >&2
+        sudo journalctl -D "$mnt/var/log/journal" -u "$2" --no-pager -o short-monotonic >&2 || true
+        echo "--- end of journal ---" >&2
+        sudo umount "$mnt"
+    fi
+    sudo losetup -d "$loop"
+}
+
 if ((rc != 0)); then
-    tail -n 80 "$WORK/install.log" >&2 || true
+    grep -E "homelab-seed|installer" "$WORK/install.log" | tail -n 60 >&2 || true
+    tail -n 30 "$WORK/install.log" >&2 || true
+    show_journal "$WORK/stick.img" homelab-seed-installer.service
     ((rc == 124)) && fail "the installer did not power off within 30 minutes"
     fail "QEMU exited with code $rc"
 fi
@@ -94,5 +110,7 @@ for ((i = 0; i < 120; i++)); do
     sleep 5
 done
 kill "$pid" 2>/dev/null || true
+wait "$pid" 2>/dev/null || true
 tail -n 80 "$WORK/boot.log" >&2 || true
+show_journal "$WORK/disk.img" homelab-seed-setup.service
 fail "the installed system did not reach a login prompt"

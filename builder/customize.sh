@@ -51,6 +51,14 @@ configure_pc_boot() {
             [[ ! -f $esp/EFI/debian/$file ]] || cp "$esp/EFI/debian/$file" "$esp/EFI/BOOT/$file"
         done
     fi
+    # Installer: its messages also go to the kernel log, so they show up on
+    # every console – the screen and a serial port (VM test, headless boxes).
+    if [[ $role == installer ]]; then
+        mkdir -p /etc/systemd/journald.conf.d
+        printf '[Journal]\nForwardToKMsg=yes\nMaxLevelKMsg=info\n' >/etc/systemd/journald.conf.d/10-homelab-seed.conf
+        # Keep the journal on the stick for troubleshooting.
+        mkdir -p /var/log/journal
+    fi
     # Keep the fallback copy current on grub updates.
     echo 'grub-efi-amd64 grub2/force_efi_extra_removable boolean true' | debconf-set-selections
     [[ -f $esp/EFI/BOOT/BOOTX64.EFI ]] || { echo "No UEFI boot loader found in the image" >&2; exit 1; }
