@@ -312,6 +312,15 @@ check "paths outside the config directory are rejected" '
     out=$(new_config ADMIN_AUTHORIZED_KEYS_FILE=/etc/passwd; (stage_config) 2>&1) && exit 1
     assert_contains "$out" "must be a path relative"'
 
+check "partitions are found by number, not by position (Debian: 1, 14, 15)" '
+    command -v jq >/dev/null || { echo "jq missing"; exit $SKIP; }
+    . "$HELPERS"; load_builder
+    sfdisk() { echo "{\"partitiontable\":{\"sectorsize\":512,\"partitions\":[{\"node\":\"/w/os.img1\",\"start\":262144,\"size\":100},{\"node\":\"/w/os.img14\",\"start\":2048,\"size\":6144},{\"node\":\"/w/os.img15\",\"start\":8192,\"size\":253952}]}}"; }
+    part_geometry x 15; assert_eq "$PART_OFFSET $PART_SIZE" "$((8192 * 512)) $((253952 * 512))"
+    part_geometry x 1; assert_eq "$PART_OFFSET" "$((262144 * 512))"
+    (part_geometry x 2) 2>/dev/null && exit 1
+    true'
+
 check "a config bundle round-trips" '
     . "$HELPERS"; load_builder
     new_config HOOKS_DIR=./hooks "ADMIN_PASSWORD='\''a \"b\" \$c'\''"

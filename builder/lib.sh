@@ -54,12 +54,16 @@ attach_loop() {
 
 # part_geometry <image> <partition-number>: sets PART_OFFSET and PART_SIZE (bytes)
 # shellcheck disable=SC2034 # results for the caller
+# Partitions are looked up by number, not by position: Debian cloud images
+# list partition 1 before 14 and 15.
 part_geometry() {
-    local json sector index=$(($2 - 1))
+    local json sector part
     json=$(sfdisk --json "$1")
     sector=$(jq -r '.partitiontable.sectorsize // 512' <<<"$json")
-    PART_OFFSET=$(($(jq -r ".partitiontable.partitions[$index].start" <<<"$json") * sector))
-    PART_SIZE=$(($(jq -r ".partitiontable.partitions[$index].size" <<<"$json") * sector))
+    part=$(jq -c --arg n "$2" '[.partitiontable.partitions[] | select(.node | test("[^0-9]" + $n + "$"))][0] // empty' <<<"$json")
+    [[ -n $part ]] || die "Partition $2 not found in $1"
+    PART_OFFSET=$(($(jq -r .start <<<"$part") * sector))
+    PART_SIZE=$(($(jq -r .size <<<"$part") * sector))
 }
 
 # fsck_ext4 <device>: exit codes 0 and 1 (errors corrected) are fine.
