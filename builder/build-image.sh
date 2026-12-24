@@ -91,8 +91,49 @@ check_sources() {
     [[ -z $crlf ]] || die "Files with Windows line endings found (clone with core.autocrlf=false):"$'\n'"$crlf"
 }
 
-# Downloads (cached) and verifies the Raspberry Pi OS image. Sets BASE_IMAGE.
+# Downloads (cached) and verifies the base image of the platform. Sets BASE_IMAGE.
 fetch_base_image() {
+    if [[ $PLATFORM == pc ]]; then fetch_debian_image; else fetch_raspios_image; fi
+}
+
+# Debian cloud image: a .tar.xz holding disk.raw, checked against SHA512SUMS.
+fetch_debian_image() {
+    local url=$DEBIAN_IMAGE_URL name archive expected actual
+    name=$(basename "$url")
+    archive=$CACHE/$name
+    log "Base image: $name"
+
+    if [[ ! -f $archive ]]; then
+        log "Downloading $url"
+        curl -fL --retry 3 --progress-bar -o "$archive.part" "$url"
+        mv "$archive.part" "$archive"
+    fi
+
+    expected=${DEBIAN_IMAGE_SHA512,,}
+    if [[ -z $expected ]]; then
+        expected=$(curl -fsSL "$(dirname "$url")/SHA512SUMS" | awk -v n="$name" '$2 == n {print $1}') || true
+        [[ -n $expected ]] || warn "No published checksum found, skipping verification"
+    fi
+    if [[ -n $expected ]]; then
+        actual=$(sha512sum "$archive" | awk '{print $1}')
+        if [[ $actual != "$expected" ]]; then
+            rm -f "$archive"
+            die "Checksum mismatch for $name (expected $expected, got $actual). Removed the download – run the build again."
+        fi
+        log "Checksum verified"
+    fi
+
+    # "latest" URLs keep their name across releases: key the unpacked image by checksum.
+    BASE_IMAGE=$CACHE/${name%.tar.xz}-$(sha512sum "$archive" | cut -c1-12).raw
+    if [[ ! -f $BASE_IMAGE ]]; then
+        log "Unpacking"
+        tar -xJf "$archive" -C "$CACHE" --to-stdout disk.raw >"$BASE_IMAGE.part" ||
+            die "$name does not contain disk.raw – not a Debian cloud image?"
+        mv "$BASE_IMAGE.part" "$BASE_IMAGE"
+    fi
+}
+
+fetch_raspios_image() {
     local url name xz expected actual
     url=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$RASPIOS_IMAGE_URL") ||
         die "Cannot reach $RASPIOS_IMAGE_URL"
@@ -129,34 +170,102 @@ fetch_base_image() {
     fi
 }
 
-# Gives the image a new random disk identifier so the installer stick and the
-# installed system never share PARTUUIDs. References are fixed in mount_image.
+# Partition layout of the base image: root and boot partition numbers and the
+# mount point of the boot partition (Debian cloud images: root 1, EFI 15).
+set_layout() {
+    if [[ $PLATFORM == pc ]]; then
+        ROOT_PART=1 BOOT_PART=15 BOOT_MOUNT=/boot/efi
+    else
+        ROOT_PART=2 BOOT_PART=1 BOOT_MOUNT=
+    fi
+}
+
+random_uuid() { cat /proc/sys/kernel/random/uuid; }
+
+# Gives the image new random disk and partition identifiers so the installer
+# stick and the installed system never share them – otherwise the bootloader
+# could pick the wrong disk while the stick is still plugged in. References
+# are rewritten in mount_image. Sets ID_MAP to "old new" lines.
 randomize_disk_id() {
-    OLD_DISK_ID=$(printf '%08x' "$(sfdisk --disk-id "$1")")
-    NEW_DISK_ID=$(od -An -N4 -tx4 /dev/urandom | tr -d ' \n')
-    sfdisk --quiet --disk-id "$1" "0x$NEW_DISK_ID" >/dev/null
+    local img=$1 n old new
+    ID_MAP=""
+    if [[ $PLATFORM == pc ]]; then
+        old=$(sfdisk --disk-id "$img") new=$(random_uuid)
+        sfdisk --quiet --disk-id "$img" "$new" >/dev/null
+        for n in $(sfdisk --json "$img" | jq -r '.partitiontable.partitions[].node' | grep -oE '[0-9]+$'); do
+            old=$(sfdisk --part-uuid "$img" "$n") new=$(random_uuid)
+            sfdisk --quiet --part-uuid "$img" "$n" "$new" >/dev/null
+            ID_MAP+="${old,,} $new"$'\n'
+        done
+    else
+        old=$(printf '%08x' "$(sfdisk --disk-id "$img")")
+        new=$(od -An -N4 -tx4 /dev/urandom | tr -d ' \n')
+        sfdisk --quiet --disk-id "$img" "0x$new" >/dev/null
+        ID_MAP+="$old $new"$'\n'
+    fi
+}
+
+# randomize_fs_ids <root-dev> <boot-dev>: new file system UUIDs (PC only; the
+# Raspberry Pi boots by PARTUUID alone). Appends to ID_MAP.
+randomize_fs_ids() {
+    local old new
+    [[ $PLATFORM == pc ]] || return 0
+    old=$(blkid -s UUID -o value "$1") new=$(random_uuid)
+    fsck_ext4 "$1"
+    tune2fs -U "$new" "$1" >/dev/null
+    ID_MAP+="$old $new"$'\n'
+    # vfat: volume serial, shown as XXXX-XXXX in upper case
+    old=$(blkid -s UUID -o value "$2")
+    new=$(od -An -N4 -tx4 /dev/urandom | tr -d ' \n')
+    fatlabel -i "$2" "$new" >/dev/null
+    new=${new^^}
+    ID_MAP+="${old^^} ${new:0:4}-${new:4:4}"$'\n'
+}
+
+# rewrite_ids <file>...: replaces every old identifier from ID_MAP.
+rewrite_ids() {
+    local old new
+    while read -r old new; do
+        [[ -n $old ]] || continue
+        sed -i "s/$old/$new/g" "$@"
+    done <<<"$ID_MAP"
 }
 
 # mount_image <image>: mounts the image at $MNT and prepares it for chroot.
 mount_image() {
-    part_geometry "$1" 2
+    local boot_loop files
+    part_geometry "$1" "$ROOT_PART"
     attach_loop "$1" "$PART_OFFSET" "$PART_SIZE"
     ROOT_LOOP=$LOOP_DEV
-    part_geometry "$1" 1
+    part_geometry "$1" "$BOOT_PART"
     attach_loop "$1" "$PART_OFFSET" "$PART_SIZE"
+    boot_loop=$LOOP_DEV
+    randomize_fs_ids "$ROOT_LOOP" "$boot_loop"
 
     mkdir -p "$MNT"
     track_mount "$ROOT_LOOP" "$MNT"
-    if [[ -d $MNT/boot/firmware ]]; then BOOT_DIR=$MNT/boot/firmware; else BOOT_DIR=$MNT/boot; fi
-    track_mount "$LOOP_DEV" "$BOOT_DIR"
+    if [[ -n $BOOT_MOUNT ]]; then BOOT_DIR=$MNT$BOOT_MOUNT
+    elif [[ -d $MNT/boot/firmware ]]; then BOOT_DIR=$MNT/boot/firmware
+    else BOOT_DIR=$MNT/boot; fi
+    mkdir -p "$BOOT_DIR"
+    track_mount "$boot_loop" "$BOOT_DIR"
     track_mount -t proc proc "$MNT/proc"
     track_mount -t sysfs sysfs "$MNT/sys"
     track_mount --bind /dev "$MNT/dev"
     track_mount --bind /dev/pts "$MNT/dev/pts"
 
-    sed -i "s/$OLD_DISK_ID/$NEW_DISK_ID/g" "$BOOT_DIR/cmdline.txt" "$MNT/etc/fstab"
-    grep -q "PARTUUID=$NEW_DISK_ID-02" "$BOOT_DIR/cmdline.txt" ||
-        die "cmdline.txt does not reference the root partition by PARTUUID – unsupported image layout"
+    if [[ $PLATFORM == pc ]]; then
+        mapfile -t files < <(find "$MNT/boot/grub/grub.cfg" "$BOOT_DIR/EFI" -name grub.cfg 2>/dev/null)
+        ((${#files[@]})) || die "No grub.cfg found – unsupported Debian image layout"
+        rewrite_ids "$MNT/etc/fstab" "${files[@]}"
+        # The kernel finds its root by PARTUUID or file system UUID; both are new now.
+        grep -qiE "root=(PARTUUID|UUID)=($(awk '{print $2}' <<<"$ID_MAP" | paste -sd '|'))" "$MNT/boot/grub/grub.cfg" ||
+            die "grub.cfg does not reference the new root partition – unsupported Debian image layout"
+    else
+        rewrite_ids "$BOOT_DIR/cmdline.txt" "$MNT/etc/fstab"
+        grep -q "PARTUUID=$(awk 'NR==1 {print $2}' <<<"$ID_MAP")-0$ROOT_PART" "$BOOT_DIR/cmdline.txt" ||
+            die "cmdline.txt does not reference the root partition by PARTUUID – unsupported image layout"
+    fi
 }
 
 unmount_image() {
@@ -179,31 +288,77 @@ apply_overlay() {
 # run_customize <role>: system configuration that has to run inside the image.
 run_customize() {
     local env=$MNT/tmp/homelab-seed-build.env
-    write_env "$env" TARGET_HOSTNAME TIMEZONE LOCALE KEYBOARD_LAYOUT ADMIN_USER ADMIN_PASSWORD \
+    write_env "$env" PLATFORM TARGET_HOSTNAME TIMEZONE LOCALE KEYBOARD_LAYOUT ADMIN_USER ADMIN_PASSWORD \
         NETWORK_INTERFACE NETWORK_IPV4 NETWORK_ADDRESS NETWORK_GATEWAY NETWORK_DNS \
         WIFI_SSID WIFI_PASSWORD WIFI_COUNTRY NTP_SERVERS
     install -m 600 "$FILES/authorized_keys" "$MNT/tmp/homelab-seed-authorized_keys"
     install -m 755 "$SRC/builder/customize.sh" "$MNT/tmp/homelab-seed-customize.sh"
 
-    prepare_chroot_emulation "$MNT"
-    chroot "$MNT" /bin/bash /tmp/homelab-seed-customize.sh "$1"
-    cleanup_chroot_emulation
+    if [[ $PLATFORM == pc ]]; then
+        chroot_network_on
+        chroot "$MNT" /bin/bash /tmp/homelab-seed-customize.sh "$1"
+        chroot_network_off
+    else
+        prepare_chroot_emulation "$MNT"
+        chroot "$MNT" /bin/bash /tmp/homelab-seed-customize.sh "$1"
+        cleanup_chroot_emulation
+    fi
 
     rm -f "$env" "$MNT/tmp/homelab-seed-authorized_keys" "$MNT/tmp/homelab-seed-customize.sh"
 }
 
+# The PC image installs packages (SSH server, firmware, …) during the build:
+# give the chroot the builder's DNS and keep services from starting.
+chroot_network_on() {
+    if [[ -e $MNT/etc/resolv.conf || -L $MNT/etc/resolv.conf ]]; then
+        mv "$MNT/etc/resolv.conf" "$MNT/etc/resolv.conf.homelab-seed"
+    fi
+    cp /etc/resolv.conf "$MNT/etc/resolv.conf"
+    printf '#!/bin/sh\nexit 101\n' >"$MNT/usr/sbin/policy-rc.d"
+    chmod 755 "$MNT/usr/sbin/policy-rc.d"
+}
+
+chroot_network_off() {
+    rm -f "$MNT/etc/resolv.conf" "$MNT/usr/sbin/policy-rc.d"
+    if [[ -e $MNT/etc/resolv.conf.homelab-seed || -L $MNT/etc/resolv.conf.homelab-seed ]]; then
+        mv "$MNT/etc/resolv.conf.homelab-seed" "$MNT/etc/resolv.conf"
+    fi
+}
+
+# BUILD_ID is shared by the installer and the system it carries: the installer
+# recognises a disk that already holds this very system.
 write_release() {
     {
         printf 'HOMELAB_SEED_VERSION=%q\n' "${SEED_VERSION:-unknown}"
         printf 'BUILD_DATE=%q\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        printf 'BUILD_ID=%q\n' "$BUILD_ID"
+        printf 'PLATFORM=%q\n' "$PLATFORM"
         printf 'BASE_IMAGE=%q\n' "$(basename "$BASE_IMAGE")"
     } >"$1"
+}
+
+# grow_root_partition <image> <bytes>: appends space to the image and to its
+# root partition (the last partition in both layouts).
+grow_root_partition() {
+    local img=$1
+    truncate -s "+$2" "$img"
+    # GPT keeps a backup header at the end of the disk: move it there first.
+    [[ $PLATFORM != pc ]] || sfdisk --quiet --relocate gpt-bak-std "$img"
+    echo ', +' | sfdisk --quiet --no-reread --no-tell-kernel -N "$ROOT_PART" "$img" >/dev/null
+    part_geometry "$img" "$ROOT_PART"
+    attach_loop "$img" "$PART_OFFSET" "$PART_SIZE"
+    fsck_ext4 "$LOOP_DEV"
+    resize2fs "$LOOP_DEV" >&2
+    release_loops
 }
 
 build_target() {
     local etc=$MNT/etc/homelab-seed
     log "Building the system image"
     cp --sparse=always "$BASE_IMAGE" "$WORK/os.img"
+    # Room for the packages the PC image installs during the build. The
+    # installer grows the root partition to the whole disk afterwards.
+    [[ $PLATFORM != pc ]] || grow_root_partition "$WORK/os.img" $((1024 * 1048576))
     randomize_disk_id "$WORK/os.img"
     mount_image "$WORK/os.img"
 
@@ -257,13 +412,7 @@ build_installer() {
     # Make room for the system image plus some headroom.
     os_size=$(stat -c %s "$WORK/os.img")
     grow=$(((os_size / 1048576 + 512) * 1048576))
-    truncate -s "+$grow" "$img"
-    echo ', +' | sfdisk --quiet --no-reread --no-tell-kernel -N 2 "$img" >/dev/null
-    part_geometry "$img" 2
-    attach_loop "$img" "$PART_OFFSET" "$PART_SIZE"
-    fsck_ext4 "$LOOP_DEV"
-    resize2fs "$LOOP_DEV" >&2
-    release_loops
+    grow_root_partition "$img" "$grow"
 
     randomize_disk_id "$img"
     mount_image "$img"
@@ -272,7 +421,7 @@ build_installer() {
     apply_overlay "$SRC/image/installer"
 
     install -d -m 700 "$etc"
-    write_env "$etc/installer.env" TARGET_DEVICE INSTALLER_IF_INSTALLED INSTALLER_AFTER_INSTALL
+    write_env "$etc/installer.env" PLATFORM TARGET_DEVICE INSTALLER_WIPE INSTALLER_AFTER_INSTALL
     write_release "$etc/release"
     install -d -m 700 "$MNT/var/lib/homelab-seed"
     log "Copying the system image into the installer"
@@ -329,7 +478,13 @@ main() {
     fi
 
     ensure_loop_nodes
-    ensure_arm64_emulation
+    if [[ $PLATFORM == pc ]]; then
+        [[ $(uname -m) == x86_64 ]] || die "PLATFORM=pc must be built on an x86-64 machine"
+    else
+        ensure_arm64_emulation
+    fi
+    set_layout
+    BUILD_ID=$(random_uuid)
     mkdir -p "$CACHE" "$WORK" "$OUT"
     fetch_base_image
     build_target

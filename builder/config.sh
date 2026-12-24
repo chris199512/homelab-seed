@@ -9,11 +9,11 @@ CONFIG_EXAMPLE=${CONFIG_EXAMPLE:-/src/config.example.env}
 # Settings that are only needed at build time or by the installer. They are not
 # copied into the installed system.
 BUILD_ONLY_KEYS=(
-    RASPIOS_IMAGE_URL RASPIOS_IMAGE_SHA256 LOCALE KEYBOARD_LAYOUT
+    RASPIOS_IMAGE_URL RASPIOS_IMAGE_SHA256 DEBIAN_IMAGE_URL DEBIAN_IMAGE_SHA512 LOCALE KEYBOARD_LAYOUT
     ADMIN_PASSWORD ADMIN_AUTHORIZED_KEYS_FILE
     NETWORK_INTERFACE NETWORK_GATEWAY NETWORK_DNS
     WIFI_SSID WIFI_PASSWORD WIFI_COUNTRY NTP_SERVERS
-    TARGET_DEVICE INSTALLER_IF_INSTALLED INSTALLER_AFTER_INSTALL HOOKS_DIR
+    TARGET_DEVICE INSTALLER_WIPE INSTALLER_IF_INSTALLED INSTALLER_AFTER_INSTALL HOOKS_DIR
 )
 
 BOOL_KEYS=(
@@ -102,6 +102,12 @@ load_config() {
     # shellcheck source=/dev/null
     . "$file"
 
+    # Deprecated: INSTALLER_IF_INSTALLED=overwrite meant "overwrite without asking".
+    if [[ -n $INSTALLER_IF_INSTALLED ]]; then
+        warn "INSTALLER_IF_INSTALLED is deprecated – use INSTALLER_WIPE (ask, yes or no)"
+        [[ $INSTALLER_IF_INSTALLED != overwrite ]] || INSTALLER_WIPE=yes
+    fi
+
     if [[ -z $SEMAPHORE_WEB_HOST && -n $SEMAPHORE_FQDN ]] && is_true "$PROXY_ENABLED"; then
         if [[ $TLS_MODE == none ]]; then
             SEMAPHORE_WEB_HOST=http://$SEMAPHORE_FQDN
@@ -137,9 +143,19 @@ validate_config() {
         is_bool "${!key}" || err "$key must be true or false"
     done
 
+    # Platform, base image
+    matches PLATFORM '^(rpi|pc)$' "use rpi or pc"
+    if [[ $PLATFORM == pc ]]; then
+        required DEBIAN_IMAGE_URL
+        [[ -z $DEBIAN_IMAGE_URL ]] || matches DEBIAN_IMAGE_URL '^https?://.+\.tar\.xz$' "expected the URL of a Debian cloud image .tar.xz"
+        [[ -z $DEBIAN_IMAGE_SHA512 ]] || matches DEBIAN_IMAGE_SHA512 '^[0-9a-fA-F]{128}$' "expected a SHA512 hex digest"
+    else
+        required RASPIOS_IMAGE_URL
+        [[ -z $RASPIOS_IMAGE_SHA256 ]] || matches RASPIOS_IMAGE_SHA256 '^[0-9a-fA-F]{64}$' "expected a SHA256 hex digest"
+    fi
+
     # System
-    required RASPIOS_IMAGE_URL ADMIN_PASSWORD ADMIN_AUTHORIZED_KEYS_FILE
-    [[ -z $RASPIOS_IMAGE_SHA256 ]] || matches RASPIOS_IMAGE_SHA256 '^[0-9a-fA-F]{64}$' "expected a SHA256 hex digest"
+    required ADMIN_PASSWORD ADMIN_AUTHORIZED_KEYS_FILE
     matches TARGET_HOSTNAME '^[a-zA-Z0-9]([a-zA-Z0-9-]{0,40}[a-zA-Z0-9])?$' "use letters, digits and '-' (max. 42 chars)"
     matches ADMIN_USER '^[a-z_][a-z0-9_-]{0,31}$' "use lowercase letters, digits, '_' and '-'"
     [[ $ADMIN_USER != root ]] || err "ADMIN_USER must not be root"
@@ -159,6 +175,7 @@ validate_config() {
         matches NETWORK_ADDRESS "^$ipv4/[0-9]{1,2}$" "expected address/prefix, e.g. 192.168.1.10/24"
         matches NETWORK_GATEWAY "^$ipv4$" "expected an IPv4 address"
     fi
+    [[ $PLATFORM != pc || $NETWORK_INTERFACE != wifi ]] || err "NETWORK_INTERFACE=wifi is only supported with PLATFORM=rpi"
     if [[ $NETWORK_INTERFACE == wifi ]]; then
         required WIFI_SSID WIFI_COUNTRY
         matches WIFI_COUNTRY '^[A-Z]{2}$' "expected a two-letter country code such as DE"
@@ -168,8 +185,9 @@ validate_config() {
     [[ -z $NTP_SERVERS ]] || matches NTP_SERVERS '^[A-Za-z0-9.:-]+( +[A-Za-z0-9.:-]+)*$' "expected host names separated by spaces"
 
     # Installer
-    matches TARGET_DEVICE '^/dev/' "must be a device path such as /dev/mmcblk0"
-    matches INSTALLER_IF_INSTALLED '^(skip|overwrite)$' "use skip or overwrite"
+    matches TARGET_DEVICE '^(auto|/dev/[A-Za-z0-9/_.-]+)$' "use auto or a device path such as /dev/mmcblk0"
+    matches INSTALLER_WIPE '^(ask|yes|no)$' "use ask, yes or no"
+    [[ -z $INSTALLER_IF_INSTALLED ]] || matches INSTALLER_IF_INSTALLED '^(skip|overwrite)$' "use skip or overwrite (deprecated, see INSTALLER_WIPE)"
     matches INSTALLER_AFTER_INSTALL '^(reboot|poweroff)$' "use reboot or poweroff"
 
     # Setup, security

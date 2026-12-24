@@ -123,20 +123,31 @@ jobs:
   # (config bundle -> action). Takes a while, so it only runs for releases and
   # on manual start. The image is not uploaded.
   build:
-    name: Test build
+    name: Test build (${{ matrix.platform }})
     if: github.event_name == 'workflow_dispatch' || inputs.test-build
     needs: [shellcheck, actionlint, hadolint, tests]
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [rpi, pc]
     steps:
       - uses: actions/checkout@v6
 
       - name: Create test configuration
+        env:
+          PLATFORM: ${{ matrix.platform }}
         run: |
           mkdir -p secrets
           ssh-keygen -q -t ed25519 -N '' -f secrets/ci_key
           cp secrets/ci_key.pub secrets/authorized_keys
-          printf 'ADMIN_PASSWORD="ci-only"\nSEMAPHORE_ADMIN_PASSWORD="ci-only"\n' >config.env
+          {
+            printf 'ADMIN_PASSWORD="ci-only"\nSEMAPHORE_ADMIN_PASSWORD="ci-only"\n'
+            printf 'PLATFORM="%s"\n' "$PLATFORM"
+            # The VM test below installs onto an empty disk and expects a power-off.
+            printf 'INSTALLER_AFTER_INSTALL="poweroff"\n'
+          } >config.env
 
       - name: Create and unpack a config bundle
         run: |
@@ -150,8 +161,20 @@ jobs:
         with:
           config: ${{ runner.temp }}/seed-config/config.env
           output: ${{ runner.temp }}/out
+          # The PC image is booted in a VM below: keep it uncompressed.
+          compress: ${{ matrix.platform == 'rpi' }}
 
       - name: Show result
         env:
           CHECKSUM: ${{ steps.seed.outputs.checksum }}
         run: ls -lh "$RUNNER_TEMP/out" && cat "$CHECKSUM"
+
+      # Boots the installer stick in a UEFI VM next to an empty disk: it must
+      # pick that disk without asking, install, power off – and the installed
+      # disk must then boot to a login prompt.
+      - name: Install and boot in a VM (PC)
+        if: matrix.platform == 'pc'
+        timeout-minutes: 40
+        env:
+          IMAGE: ${{ steps.seed.outputs.image }}
+        run: bash tests/vm-test.sh "$IMAGE"

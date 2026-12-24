@@ -1,32 +1,162 @@
 #!/bin/bash
-# Writes the bundled system image to TARGET_DEVICE, verifies it and reboots
+# Writes the bundled system image to the target disk, verifies it and reboots
 # (run by homelab-seed-installer.service on the installer stick).
+#
+# Target: TARGET_DEVICE, or with "auto" the only disk besides the stick – with
+# several disks the installer asks on tty1. A disk that is not empty is only
+# overwritten as INSTALLER_WIPE says (ask on tty1, yes, no).
 set -Eeuo pipefail
 
+# Tests point SEED_COMMON and SEED_INSTALLER_ENV into the repository.
 # shellcheck source=image/common/usr/local/lib/homelab-seed/common.sh
-. /usr/local/lib/homelab-seed/common.sh
+. "${SEED_COMMON:-/usr/local/lib/homelab-seed/common.sh}"
 # shellcheck source=/dev/null
-. "$SEED_ETC/installer.env"
+. "${SEED_INSTALLER_ENV:-$SEED_ETC/installer.env}"
+PLATFORM=${PLATFORM:-rpi}
+INSTALLER_WIPE=${INSTALLER_WIPE:-ask}
 
 IMAGE=$SEED_STATE/os.img
+# Questions and answers go to the screen and keyboard. Tests point these
+# elsewhere (TTY_FD: an already open file descriptor to read answers from).
+TTY_IN=${TTY_IN:-/dev/tty1}
+TTY_OUT=${TTY_OUT:-/dev/tty1}
 
 # Disk that holds the running system, e.g. "sda".
 root_disk() {
     lsblk -no PKNAME "$(findmnt -no SOURCE /)" | head -n1
 }
 
-# Whether the target already contains a homelab-seed system.
-already_installed() {
-    local part mnt rc=1
-    part=$(part_dev "$1" 2)
-    [[ -b $part ]] || return 1
+# say <text>: shows a line on the screen (and in the journal).
+say() {
+    log "$*"
+    printf '%s\n' "$*" >>"$TTY_OUT" 2>/dev/null || true
+}
+
+# ask <prompt>: reads one answer from the keyboard.
+ask() {
+    local answer=""
+    printf '\n%s ' "$1" >>"$TTY_OUT"
+    if [[ -n ${TTY_FD:-} ]]; then
+        IFS= read -r -u "$TTY_FD" answer || true
+    else
+        IFS= read -r answer <"$TTY_IN" || true
+    fi
+    printf '%s\n' "$answer"
+}
+
+# candidate_disks <min-bytes>: whole disks that could take the system, one
+# "path size model" line each: not the stick, not read-only, big enough.
+candidate_disks() {
+    local min=$1 own name type ro size model
+    own=$(root_disk)
+    while read -r name type ro size model; do
+        [[ $type == disk && $ro == 0 ]] || continue
+        [[ $(basename "$name") != "$own" ]] || continue
+        [[ $name != /dev/zram* && $name != /dev/loop* && $name != /dev/mmcblk*boot* ]] || continue
+        ((size >= min)) || continue
+        printf '%s %s %s\n' "$name" "$size" "${model:--}"
+    done < <(lsblk -dbnpo NAME,TYPE,RO,SIZE,MODEL)
+}
+
+human_size() {
+    numfmt --to=iec --suffix=B "$1" 2>/dev/null || echo "$1 bytes"
+}
+
+# choose_disk <candidates>: the only candidate, or the one picked on tty1.
+choose_disk() {
+    local -a disks=() lines=()
+    local line answer i
+    mapfile -t lines <<<"$1"
+    for line in "${lines[@]}"; do [[ -z $line ]] || disks+=("$line"); done
+    if ((${#disks[@]} == 1)); then
+        echo "${disks[0]%% *}"
+        return
+    fi
+    while :; do
+        say "Several disks found – which one should get the system? EVERYTHING ON IT WILL BE ERASED."
+        for i in "${!disks[@]}"; do
+            read -r line answer _ <<<"${disks[i]}"
+            say "  $((i + 1))) $line  $(human_size "$answer")  ${disks[i]#* * }"
+        done
+        answer=$(ask "Number (1-${#disks[@]}):")
+        if [[ $answer =~ ^[0-9]+$ ]] && ((answer >= 1 && answer <= ${#disks[@]})); then
+            echo "${disks[answer - 1]%% *}"
+            return
+        fi
+        say "Invalid choice: '$answer'"
+    done
+}
+
+# find_target: sets TARGET to the disk to install to.
+find_target() {
+    local min candidates
+    min=$(stat -c %s "$IMAGE")
+    if [[ $TARGET_DEVICE != auto ]]; then
+        log "Waiting for target device $TARGET_DEVICE..."
+        wait_until 120 2 test -b "$TARGET_DEVICE" ||
+            die "Target device $TARGET_DEVICE not found. Is the disk or SD card inserted?"
+        TARGET=$(readlink -f "$TARGET_DEVICE")
+        [[ $(lsblk -dno TYPE "$TARGET") == disk ]] || die "$TARGET is not a whole disk"
+        [[ $(basename "$TARGET") != "$(root_disk)" ]] ||
+            die "$TARGET holds the running installer – refusing to overwrite it. Check TARGET_DEVICE."
+        (($(blockdev --getsize64 "$TARGET") >= min)) || die "$TARGET is smaller than the system image"
+        return
+    fi
+    candidates=$(candidate_disks "$min")
+    if [[ -z $candidates ]]; then
+        say "No disk found to install to (at least $(human_size "$min")). Insert one – waiting..."
+        until candidates=$(candidate_disks "$min") && [[ -n $candidates ]]; do sleep 5; done
+        sleep 3 # let a just inserted disk settle
+        candidates=$(candidate_disks "$min")
+    fi
+    TARGET=$(choose_disk "$candidates")
+}
+
+# disk_contents <disk>: what is on the disk, empty output for a blank disk.
+disk_contents() {
+    local parts
+    if [[ -z $(wipefs --no-act --noheadings "$1" 2>/dev/null) ]] &&
+        [[ -z $(lsblk -nro FSTYPE "$1" | tr -d '[:space:]') ]]; then
+        return 0
+    fi
+    parts=$(lsblk -nro NAME,FSTYPE,LABEL,SIZE "$1" | tail -n +2 | awk '{printf "    %s %s %s %s\n", $1, ($2 ? $2 : "-"), ($3 ? $3 : ""), $4}')
+    printf '%s\n' "${parts:-    (partition table or file system signature, no partitions)}"
+}
+
+# release_value <disk> <key>: a value from /etc/homelab-seed/release of a
+# homelab-seed system on the disk, empty if there is none.
+release_value() {
+    local part mnt value=""
+    part=$(part_dev "$1" "$(root_part_number)")
+    [[ -b $part ]] || return 0
     mnt=$(mktemp -d)
-    if mount -t ext4 -o ro,noload "$part" "$mnt" 2>/dev/null; then
-        [[ ! -f $mnt/etc/homelab-seed/release ]] || rc=0
+    if mount -o ro "$part" "$mnt" 2>/dev/null; then
+        if [[ -f $mnt/etc/homelab-seed/release ]]; then
+            value=$(sed -n "s/^$2=//p" "$mnt/etc/homelab-seed/release" | tr -d "'\"")
+        fi
         umount "$mnt"
     fi
     rmdir "$mnt"
-    return "$rc"
+    printf '%s\n' "$value"
+}
+
+root_part_number() {
+    if [[ $PLATFORM == pc ]]; then echo 1; else echo 2; fi
+}
+
+# confirm_wipe <disk> <contents>: returns 0 if the disk may be overwritten.
+confirm_wipe() {
+    local answer
+    case $INSTALLER_WIPE in
+        yes) log "$1 is not empty – overwriting it (INSTALLER_WIPE=yes)"; return 0 ;;
+        no) say "$1 is not empty and INSTALLER_WIPE=no – nothing was changed."; return 1 ;;
+    esac
+    say "$1 is not empty:"
+    say "$2"
+    answer=$(ask "Erase ALL data on $1 and install the system? Type YES to continue:")
+    [[ $answer == YES ]] && return 0
+    say "Cancelled – nothing was changed."
+    return 1
 }
 
 unmount_target() {
@@ -52,41 +182,63 @@ write_image() {
     blockdev --rereadpt "$target" 2>/dev/null || true
 }
 
+# PC: the image is smaller than the disk. Move the backup GPT to the end, grow
+# the root partition (the last one) and register a UEFI boot entry.
+finish_pc() {
+    local target=$1 root
+    log "Growing the root partition to the whole disk"
+    sfdisk --quiet --relocate gpt-bak-std "$target" || warn "Could not move the backup partition table"
+    partprobe "$target" 2>/dev/null || blockdev --rereadpt "$target" 2>/dev/null || true
+    udevadm settle || true
+    growpart "$target" 1 || warn "Could not grow the root partition"
+    root=$(part_dev "$target" 1)
+    udevadm settle || true
+    e2fsck -fy "$root" >/dev/null || true
+    resize2fs "$root" >/dev/null || warn "Could not grow the root file system"
+
+    if [[ -d /sys/firmware/efi/efivars ]]; then
+        log "Adding a UEFI boot entry for $target"
+        efibootmgr --quiet --create --disk "$target" --part 15 --label "homelab-seed" \
+            --loader '\EFI\debian\shimx64.efi' ||
+            warn "Could not add a UEFI boot entry – the disk still boots via the fallback loader"
+    fi
+}
+
 main() {
-    local target
+    local contents this_build disk_build
     banner "homelab-seed installer"
     [[ -f $IMAGE ]] || die "System image $IMAGE is missing"
 
-    log "Waiting for target device $TARGET_DEVICE..."
-    wait_until 120 2 test -b "$TARGET_DEVICE" ||
-        die "Target device $TARGET_DEVICE not found. Is the SD card inserted?"
-    target=$(readlink -f "$TARGET_DEVICE")
+    find_target
+    say "Target disk: $TARGET ($(human_size "$(blockdev --getsize64 "$TARGET")"))"
 
-    [[ $(lsblk -dno TYPE "$target") == disk ]] || die "$target is not a whole disk"
-    [[ $(basename "$target") != "$(root_disk)" ]] ||
-        die "$target holds the running installer – refusing to overwrite it. Check TARGET_DEVICE."
-    (($(blockdev --getsize64 "$target") >= $(stat -c %s "$IMAGE"))) ||
-        die "$target is smaller than the system image"
-
-    if already_installed "$target"; then
-        if [[ $INSTALLER_IF_INSTALLED != overwrite ]]; then
-            banner "$target already contains a homelab-seed system – nothing to do"
-            log "Remove the USB stick and reboot, or rebuild with INSTALLER_IF_INSTALLED=overwrite."
+    contents=$(disk_contents "$TARGET")
+    if [[ -n $contents ]]; then
+        this_build=$(sed -n "s/^BUILD_ID=//p" "$SEED_ETC/release" | tr -d "'\"")
+        disk_build=$(release_value "$TARGET" BUILD_ID)
+        if [[ -n $this_build && $disk_build == "$this_build" ]]; then
+            banner "$TARGET already holds the system from this stick – nothing to do"
+            say "Remove the installer stick and restart the machine."
             exit 0
         fi
-        log "$target already contains a homelab-seed system – overwriting it"
+        confirm_wipe "$TARGET" "$contents" || exit 0
     fi
 
-    unmount_target "$target"
-    if ! write_image "$target"; then
+    unmount_target "$TARGET"
+    if ! write_image "$TARGET"; then
         log "Retrying once..."
-        write_image "$target" || die "Writing the image to $target failed twice. Try another SD card."
+        write_image "$TARGET" || die "Writing the image to $TARGET failed twice. Try another disk."
     fi
+    [[ $PLATFORM != pc ]] || finish_pc "$TARGET"
 
     banner "Installation finished – ${INSTALLER_AFTER_INSTALL} in 10 seconds"
-    log "The system configures itself on its first boot. Follow it with: journalctl -fu homelab-seed-setup"
+    say "Remove the installer stick. The system configures itself on its first boot."
+    log "Follow it with: journalctl -fu homelab-seed-setup"
     sleep 10
     systemctl "$INSTALLER_AFTER_INSTALL"
 }
 
-main "$@"
+# Allow tests to source this file without running the installer.
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    main "$@"
+fi

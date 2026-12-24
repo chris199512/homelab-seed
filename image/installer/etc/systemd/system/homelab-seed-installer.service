@@ -1,6 +1,8 @@
 [Unit]
 Description=homelab-seed installer: write the system image to the target disk
 After=local-fs.target systemd-udevd.service
+# The installer may ask on tty1: the login prompt waits until it is done.
+Before=getty@tty1.service
 ConditionPathExists=/var/lib/homelab-seed/os.img
 
 [Service]

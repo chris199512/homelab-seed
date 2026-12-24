@@ -103,6 +103,12 @@ invalid() {
     if out=$(validate "$@"); then printf 'expected the config to be invalid\n%s\n' "$out"; return 1; fi
     printf '%s\n' "$out"
 }
+load_installer() {
+    export SEED_COMMON=$REPO/image/common/usr/local/lib/homelab-seed/common.sh
+    export SEED_INSTALLER_ENV=$PWD/installer.env
+    printf "PLATFORM=pc\nTARGET_DEVICE=auto\nINSTALLER_WIPE=ask\nINSTALLER_AFTER_INSTALL=reboot\n" >"$SEED_INSTALLER_ENV"
+    . "$REPO/image/installer/usr/local/sbin/homelab-seed-installer"
+}
 load_target() {
     . "$REPO/image/common/usr/local/lib/homelab-seed/common.sh"
     SEED_ETC=$PWD/etc
@@ -226,6 +232,29 @@ check "network: static and Wi-Fi settings are checked" '
     assert_contains "$out" "WIFI_SSID must be set"
     assert_contains "$out" "WIFI_PASSWORD must be 8"
     assert_contains "$out" "two-letter country code"'
+
+check "platform: pc is valid with Ethernet, rejects Wi-Fi and unknown platforms" '
+    . "$HELPERS"; load_builder
+    validate PLATFORM=pc >/dev/null
+    out=$(invalid PLATFORM=pc NETWORK_INTERFACE=wifi WIFI_SSID=Home)
+    assert_contains "$out" "NETWORK_INTERFACE=wifi is only supported with PLATFORM=rpi"
+    out=$(invalid PLATFORM=mac)
+    assert_contains "$out" "PLATFORM="
+    out=$(invalid PLATFORM=pc DEBIAN_IMAGE_URL=https://example.org/disk.qcow2 DEBIAN_IMAGE_SHA512=abc)
+    assert_contains "$out" "Debian cloud image .tar.xz"
+    assert_contains "$out" "SHA512"'
+
+check "installer settings: auto target, wipe policy, deprecated setting" '
+    . "$HELPERS"; load_builder
+    validate TARGET_DEVICE=auto INSTALLER_WIPE=yes >/dev/null
+    validate TARGET_DEVICE=/dev/nvme0n1 INSTALLER_WIPE=no >/dev/null
+    out=$(invalid TARGET_DEVICE=sda INSTALLER_WIPE=maybe)
+    assert_contains "$out" "TARGET_DEVICE"
+    assert_contains "$out" "INSTALLER_WIPE"
+    new_config INSTALLER_IF_INSTALLED=overwrite
+    out=$( (stage_config && validate_config "$STAGE" && echo "wipe=$INSTALLER_WIPE") 2>&1 )
+    assert_contains "$out" "INSTALLER_IF_INSTALLED is deprecated"
+    assert_contains "$out" "wipe=yes"'
 
 check "component dependencies are enforced" '
     . "$HELPERS"; load_builder
@@ -405,6 +434,51 @@ check "hooks run once each, with the settings in the environment" '
     run_hook() { ( set -a; . "$SEED_ETC/config.env"; set +a; exec bash "$1" ); }
     run_hooks 2>/dev/null; run_hooks 2>/dev/null
     assert_eq "$(cat runs)" "run"$'\''\n'\''"seed"'
+
+echo "Installer"
+
+check "installer: disks are filtered – not the stick, not read-only, not too small" '
+    . "$HELPERS"; load_installer
+    root_disk() { echo sda; }
+    lsblk() {
+        printf "%s\n" "/dev/sda disk 0 32000000000 Stick" "/dev/sdb disk 1 500000000000 RO" \
+            "/dev/zram0 disk 0 8000000000 -" "/dev/mmcblk0 disk 0 1000 Tiny" \
+            "/dev/nvme0n1 disk 0 500000000000 Samsung SSD 980" "/dev/sr0 rom 0 4000000000 DVD"
+    }
+    out=$(candidate_disks 4000000000)
+    assert_eq "$out" "/dev/nvme0n1 500000000000 Samsung SSD 980"'
+
+check "installer: one disk is taken without asking, several are offered on tty1" '
+    . "$HELPERS"; load_installer
+    TTY_OUT=$PWD/screen
+    TTY_IN=/dev/null
+    assert_eq "$(choose_disk "/dev/sdb 1000 One")" "/dev/sdb"
+    [[ ! -s screen ]] || { echo "asked although there was only one disk"; exit 1; }
+    printf "7\n2\n" >answers; exec 3<answers; TTY_FD=3
+    out=$(choose_disk "/dev/sda 1000 A"$'\''\n'\''"/dev/nvme0n1 2000 Samsung SSD" 2>/dev/null)
+    assert_eq "$out" "/dev/nvme0n1"
+    assert_contains "$(cat screen)" "2) /dev/nvme0n1"
+    assert_contains "$(cat screen)" "Samsung SSD"
+    assert_contains "$(cat screen)" "Invalid choice: '\''7'\''"'
+
+check "installer: wiping a used disk follows INSTALLER_WIPE" '
+    . "$HELPERS"; load_installer
+    TTY_OUT=$PWD/screen
+    INSTALLER_WIPE=yes; confirm_wipe /dev/sdb "    sdb1 ext4" 2>/dev/null
+    INSTALLER_WIPE=no; confirm_wipe /dev/sdb "    sdb1 ext4" 2>/dev/null && exit 1
+    INSTALLER_WIPE=ask
+    echo yes >a; TTY_IN=$PWD/a; confirm_wipe /dev/sdb "    sdb1 ext4" 2>/dev/null && { echo "lowercase yes must not wipe"; exit 1; }
+    echo YES >a; confirm_wipe /dev/sdb "    sdb1 ext4 rootfs" 2>/dev/null
+    assert_contains "$(cat screen)" "sdb1 ext4 rootfs"
+    assert_contains "$(cat screen)" "Type YES"'
+
+check "installer: a blank disk counts as empty, partitions do not" '
+    . "$HELPERS"; load_installer
+    wipefs() { [[ -n ${SIG:-} ]] && echo "0x1fe dos 55 aa"; return 0; }
+    lsblk() { if [[ $* == *FSTYPE\ * ]]; then printf "%s\n" "${FS:-}"; else printf "sdb - - 1G\nsdb1 ext4 rootfs 1G\n"; fi; }
+    assert_eq "$(disk_contents /dev/sdb)" ""
+    SIG=1 FS=ext4
+    assert_contains "$(disk_contents /dev/sdb)" "sdb1 ext4 rootfs 1G"'
 
 echo "Workflows"
 

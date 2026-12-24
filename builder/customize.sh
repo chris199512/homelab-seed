@@ -1,6 +1,7 @@
 #!/bin/bash
-# Runs inside the Raspberry Pi OS image (chroot) and applies the base system
+# Runs inside the base image (chroot) and applies the base system
 # configuration. Usage: customize.sh <installer|target>
+# PLATFORM=rpi: Raspberry Pi OS (emulated arm64), PLATFORM=pc: Debian cloud image.
 set -Eeuo pipefail
 
 role=$1
@@ -8,6 +9,52 @@ role=$1
 . /tmp/homelab-seed-build.env
 
 log() { printf '  [%s] %s\n' "$role" "$*" >&2; }
+
+# The Debian "nocloud" image is minimal: no SSH server, no locales, no
+# firmware for common network cards. The installer needs partition tools.
+install_pc_packages() {
+    local packages=(openssh-server locales cloud-guest-utils efibootmgr)
+    [[ $PLATFORM == pc ]] || return 0
+    if [[ $role == target ]]; then packages+=(firmware-realtek firmware-misc-nonfree); fi
+    log "Packages: ${packages[*]}"
+    if [[ -f /etc/apt/sources.list.d/debian.sources ]]; then
+        sed -i -E '/^Components:/{/non-free-firmware/! s/$/ non-free-firmware/}' /etc/apt/sources.list.d/debian.sources
+    fi
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get install -y -qq --no-install-recommends "${packages[@]}" >/dev/null
+    apt-get clean
+    rm -rf /var/lib/apt/lists/*
+    # Host keys made now would be the same on every machine built from this
+    # image: create them on first boot instead.
+    rm -f /etc/ssh/ssh_host_*
+    mkdir -p /etc/systemd/system/ssh.service.d
+    printf '[Service]\nExecStartPre=\nExecStartPre=/usr/bin/ssh-keygen -A\nExecStartPre=/usr/sbin/sshd -t\n' >/etc/systemd/system/ssh.service.d/10-homelab-seed-hostkeys.conf
+}
+
+# PC: boot messages and the installer's questions belong on the screen, not
+# only on the serial port the cloud image prefers (the last console= wins).
+# Also keep a copy of the boot loader at the removable-media path, so any UEFI
+# firmware boots the disk – even without a boot entry for it.
+configure_pc_boot() {
+    local esp=/boot/efi file
+    [[ $PLATFORM == pc ]] || return 0
+    log "Boot: console on screen, UEFI fallback loader"
+    for file in /boot/grub/grub.cfg /etc/default/grub /etc/default/grub.d/*.cfg; do
+        [[ -f $file ]] || continue
+        sed -i -E 's/console=tty0 (console=ttyS0[^ "]*)/\1 console=tty0/' "$file"
+    done
+    if [[ ! -f $esp/EFI/BOOT/BOOTX64.EFI && -f $esp/EFI/debian/shimx64.efi ]]; then
+        install -d "$esp/EFI/BOOT"
+        cp "$esp/EFI/debian/shimx64.efi" "$esp/EFI/BOOT/BOOTX64.EFI"
+        for file in grubx64.efi mmx64.efi; do
+            [[ ! -f $esp/EFI/debian/$file ]] || cp "$esp/EFI/debian/$file" "$esp/EFI/BOOT/$file"
+        done
+    fi
+    # Keep the fallback copy current on grub updates.
+    echo 'grub-efi-amd64 grub2/force_efi_extra_removable boolean true' | debconf-set-selections
+    [[ -f $esp/EFI/BOOT/BOOTX64.EFI ]] || { echo "No UEFI boot loader found in the image" >&2; exit 1; }
+}
 
 set_hostname() {
     local name=$TARGET_HOSTNAME
@@ -65,6 +112,8 @@ create_admin() {
     done
     usermod -aG "$(IFS=,; echo "${groups[*]}")" "$ADMIN_USER"
     printf '%s:%s\n' "$ADMIN_USER" "$ADMIN_PASSWORD" | chpasswd
+    # The Debian nocloud image allows root to log in without a password.
+    passwd -l root >/dev/null
 
     home=$(getent passwd "$ADMIN_USER" | cut -d: -f6)
     install -d -m 700 -o "$ADMIN_USER" -g "$ADMIN_USER" "$home/.ssh"
@@ -78,9 +127,33 @@ create_admin() {
     [[ ! -d /etc/cloud ]] || touch /etc/cloud/cloud-init.disabled
 }
 
+# PC: netplan (systemd-networkd) for every Ethernet port – interface names
+# differ from PC to PC (enp3s0, eno1, …).
+configure_network_pc() {
+    local file=/etc/netplan/90-homelab-seed.yaml server dns=""
+    log "Network: ethernet, IPv4 $NETWORK_IPV4${NETWORK_ADDRESS:+ ($NETWORK_ADDRESS)}"
+    rm -f /etc/netplan/*.yaml
+    for server in $NETWORK_DNS; do dns+="${dns:+, }$server"; done
+    {
+        printf 'network:\n  version: 2\n  renderer: networkd\n  ethernets:\n    lan:\n'
+        printf '      match:\n        name: "e*"\n'
+        if [[ $NETWORK_IPV4 == static ]]; then
+            printf '      dhcp4: false\n      addresses: [%s]\n' "$NETWORK_ADDRESS"
+            printf '      routes:\n        - to: default\n          via: %s\n' "$NETWORK_GATEWAY"
+        else
+            printf '      dhcp4: true\n'
+            [[ -z $dns ]] || printf '      dhcp4-overrides:\n        use-dns: false\n'
+        fi
+        [[ -z $dns ]] || printf '      nameservers:\n        addresses: [%s]\n' "$dns"
+        printf '      dhcp6: true\n'
+    } >"$file"
+    chmod 600 "$file"
+}
+
 # NetworkManager connection profile for the configured interface.
 configure_network() {
     local dir=/etc/NetworkManager/system-connections file ipv4 dns="" server
+    [[ $PLATFORM != pc ]] || { configure_network_pc; return; }
     [[ -d /etc/NetworkManager ]] || { echo "NetworkManager not found – unsupported Raspberry Pi OS release" >&2; exit 1; }
     mkdir -p "$dir"
     log "Network: $NETWORK_INTERFACE, IPv4 $NETWORK_IPV4${NETWORK_ADDRESS:+ ($NETWORK_ADDRESS)}"
@@ -150,6 +223,8 @@ enable_role_service() {
     esac
 }
 
+install_pc_packages
+configure_pc_boot
 set_hostname
 set_locale
 create_admin
