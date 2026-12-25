@@ -59,6 +59,9 @@ configure_pc_boot() {
         # Keep the journal on the stick for troubleshooting.
         mkdir -p /var/log/journal
     fi
+    # systemd-firstboot would stop the first boot to ask for locale and keymap
+    # on the console – homelab-seed sets them itself.
+    systemctl mask systemd-firstboot.service >/dev/null 2>&1 || true
     # Keep the fallback copy current on grub updates.
     echo 'grub-efi-amd64 grub2/force_efi_extra_removable boolean true' | debconf-set-selections
     [[ -f $esp/EFI/BOOT/BOOTX64.EFI ]] || { echo "No UEFI boot loader found in the image" >&2; exit 1; }
@@ -86,6 +89,9 @@ set_locale() {
     fi
     locale-gen >/dev/null
     update-locale LANG="$LOCALE"
+    # systemd reads these, Debian's tools the files above.
+    echo "LANG=$LOCALE" >/etc/locale.conf
+    [[ -f /etc/vconsole.conf ]] || echo "KEYMAP=$KEYBOARD_LAYOUT" >/etc/vconsole.conf
 
     if [[ -f /etc/default/keyboard ]]; then
         sed -i "s/^XKBLAYOUT=.*/XKBLAYOUT=\"$KEYBOARD_LAYOUT\"/" /etc/default/keyboard
