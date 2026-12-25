@@ -1,5 +1,5 @@
 name: homelab-seed
-description: Build a self-installing Raspberry Pi installer image with homelab-seed
+description: Build a self-installing installer image (Raspberry Pi or UEFI PC) with homelab-seed
 author: chris199512
 branding:
   icon: package

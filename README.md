@@ -94,7 +94,8 @@ Docker Desktop cannot share mapped network drives with containers.
 
 ### Flashing
 
-The image ends up in `out/`. Write it to the USB stick with
+The image ends up in `out/` as `homelab-seed-<hostname>-<date>.img`
+(`homelab-seed-<hostname>-pc-<date>.img` for a PC). Write it to the USB stick with
 [Raspberry Pi Imager](https://www.raspberrypi.com/software/) ("Use custom",
 **without** OS customisation) or [balenaEtcher](https://etcher.balena.io/).
 

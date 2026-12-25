@@ -433,8 +433,11 @@ build_installer() {
 }
 
 publish() {
-    local name
-    name="homelab-seed-$TARGET_HOSTNAME-$(date -u +%Y%m%d-%H%M).img"
+    local name suffix=""
+    # The platform is part of the name, so images of both platforms built
+    # from one configuration don't overwrite each other.
+    [[ $PLATFORM == rpi ]] || suffix="-$PLATFORM"
+    name="homelab-seed-$TARGET_HOSTNAME$suffix-$(date -u +%Y%m%d-%H%M).img"
     rm -f "$WORK/os.img"
     mv "$WORK/installer.img" "$WORK/$name"
     if is_true "${SEED_XZ:-false}"; then
